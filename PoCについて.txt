@@ -1,0 +1,4 @@
+test_heartbleed_poc.cについては、
+（Heartbleed 全RAMスキャンvs aegis-privsep 対照実証コードになります。
+test_phase3_unveil_poc.c
+ネットワーク版 unveil ＆ Phase3 おとりトリップワイヤー実証コードになります
