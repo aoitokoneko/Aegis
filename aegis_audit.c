@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * File: aegis_audit.c (Aegis 3D Security Posture & Gap Visualizer CLI)
+ * File: aegis_audit.c (Aegis 3D Security Posture & Gap Visualizer CLI v2)
  * SPDX-License-Identifier: Apache-2.0
  * Philosophy: Minimalist, Zero-Dependency UNIX Security Auditor in C
  * Build: gcc -O2 -Wall -Wextra aegis_audit.c -o aegis-audit
@@ -50,6 +50,7 @@ struct audit_ctx {
     bool     has_suid_file;
     bool     has_aegis_init;
     bool     has_ratchet_so;
+    bool     has_privsep_so;
     bool     has_vpatch_bin;
     char     sensitive_files[MAX_SENSITIVE][PATH_MAX];
     size_t   sensitive_count;
@@ -76,7 +77,6 @@ struct audit_ctx {
     bool     p2_freeze_net;
     bool     p2_freeze_fork;
     bool     p2_freeze_code;
-    bool     has_privsep_so;
     bool     has_dangerous_syscall;
     int      dangerous_sc_nr;
 
@@ -86,6 +86,8 @@ struct audit_ctx {
     char     vp_deny_pats[MAX_VPATCH_ITEMS][256];
     size_t   vp_deny_count;
     size_t   vp_redir_count;
+    size_t   vp_net_unveil_count;
+    size_t   vp_tripwire_count;
     bool     vp_blocks_metadata_ip;
     bool     vp_blocks_tiocsti;
     size_t   vp_origin_count;
@@ -160,10 +162,9 @@ static void add_finding(struct audit_ctx *ctx, enum sev_level sev,
 }
 
 /* ============================================================================
- * 1. 非実行 ELF64 .dynsym 静的スキャナ (危険関数のインポート有無を検査)
+ * 1. 非実行 ELF64 .dynsym 静的スキャナ
  * ============================================================================ */
 static void scan_elf_dynsym(struct audit_ctx *ctx, const char *full_path, const char *rel_path) {
-    /* libc 自体や Aegis 自身のランタイムは除外し、保護対象アプリ・拡張モジュールのみを検査 */
     if (strstr(rel_path, "/libc.so") || strstr(rel_path, "/ld-linux") ||
         strstr(rel_path, "aegis-init") || strstr(rel_path, "aegis-vpatch") ||
         strstr(rel_path, "aegis-privsep") || strstr(rel_path, "libaegis_ratchet.so") ||
@@ -235,7 +236,7 @@ static void scan_elf_dynsym(struct audit_ctx *ctx, const char *full_path, const 
 }
 
 /* ============================================================================
- * 2. RootFS 物理構造ウォーカー (Shell混入・SUID・機密ファイル露出の検出)
+ * 2. RootFS 物理構造ウォーカー
  * ============================================================================ */
 static bool is_sensitive_rel_path(const char *rel) {
     if (strcmp(rel, "/etc/shadow") == 0 || strcmp(rel, "/etc/gshadow") == 0) return true;
@@ -313,10 +314,9 @@ static void walk_rootfs(struct audit_ctx *ctx, const char *base_root, const char
 }
 
 /* ============================================================================
- * 3. aegis.policy & aegis.vpatch パーサ
+ * 3. aegis.policy & aegis.vpatch (v2: NET_UNVEIL + TRIPWIRE 対応) パーサ
  * ============================================================================ */
 static bool is_dangerous_extra_syscall(int nr) {
-    /* x86_64: ptrace(101), memfd_create(319), bpf(321), userfaultfd(323), io_uring_setup(425) */
     return (nr == 101 || nr == 319 || nr == 321 || nr == 323 || nr == 425);
 }
 
@@ -325,7 +325,6 @@ static void parse_policy_file(struct audit_ctx *ctx, const char *policy_path) {
     if (!fp) return;
     ctx->policy_loaded = true;
 
-    /* aegis-init のデフォルト値と一致させる */
     ctx->freeze_code   = true;
     ctx->freeze_execve = true;
     ctx->freeze_tls    = true;
@@ -392,11 +391,25 @@ static void parse_vpatch_file(struct audit_ctx *ctx, const char *vpatch_path) {
                 (void)safe_copy(ctx->vp_deny_pats[ctx->vp_deny_count++], 256, a);
             }
             ctx->vp_total_rules++;
+        } else if (sscanf(p, "VPATCH_TRIPWIRE_PATH %255s", a) == 1) {
+            if (ctx->vp_deny_count < MAX_VPATCH_ITEMS) {
+                (void)safe_copy(ctx->vp_deny_pats[ctx->vp_deny_count++], 256, a);
+            }
+            ctx->vp_tripwire_count++;
+            ctx->vp_total_rules++;
         } else if (sscanf(p, "VPATCH_PATH_REDIR %255s %255s", a, b) == 2) {
             ctx->vp_redir_count++;
             ctx->vp_total_rules++;
         } else if (sscanf(p, "VPATCH_NET_DENY %255s", a) == 1) {
             if (strncmp(a, "169.254.169.254:", 16) == 0) ctx->vp_blocks_metadata_ip = true;
+            ctx->vp_total_rules++;
+        } else if (sscanf(p, "VPATCH_TRIPWIRE_NET %255s", a) == 1) {
+            if (strncmp(a, "169.254.169.254:", 16) == 0) ctx->vp_blocks_metadata_ip = true;
+            ctx->vp_tripwire_count++;
+            ctx->vp_total_rules++;
+        } else if (sscanf(p, "VPATCH_NET_UNVEIL %255s", a) == 1) {
+            if (strncmp(a, "169.254.169.254:", 16) != 0) ctx->vp_blocks_metadata_ip = true;
+            ctx->vp_net_unveil_count++;
             ctx->vp_total_rules++;
         } else if (sscanf(p, "VPATCH_ORIGIN_ONLY %d %255s", &nr, a) == 2) {
             ctx->vp_origin_count++;
@@ -493,7 +506,7 @@ static void evaluate_posture(struct audit_ctx *ctx) {
                     "Bundle libaegis_ratchet.so and set 'FREEZE_EXECVE 1' in aegis.policy", 10);
     }
 
-    /* [4] 時間軸 × 境界軸: リバースシェル & SSRF ネットワーク評価 */
+    /* [4] 時間軸 × 境界軸: リバースシェル & SSRF & Network unveil 評価 */
     if (!ctx->allow_net) {
         add_finding(ctx, SEV_GUARDED, "Network Air-Gapped",
                     "ALLOW_NET=0: socket/connect/bind/listen blocked at Phase-0.",
@@ -502,14 +515,20 @@ static void evaluate_posture(struct audit_ctx *ctx) {
         add_finding(ctx, SEV_GUARDED, "Reverse Shell & SSRF",
                     "Outbound socket/connect permanently frozen after listen() (PHASE2_FREEZE_NET=1).",
                     NULL, 0);
+    } else if (ctx->vp_net_unveil_count > 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "Outbound connect() Default-Deny whitelisted to %zu peer(s) via Zero-TOCTOU VPATCH_NET_UNVEIL.",
+                 ctx->vp_net_unveil_count);
+        add_finding(ctx, SEV_GUARDED, "Network Unveil Whitelist", msg, NULL, 0);
     } else {
         if (!ctx->vp_blocks_metadata_ip) {
             add_finding(ctx, SEV_HIGH, "SSRF / Outbound Net Open",
-                        "Steady-state outbound connect() is open without Cloud Metadata SSRF protection!",
-                        "Add 'VPATCH_NET_DENY 169.254.169.254:0' to aegis.vpatch (or enable PHASE2_FREEZE_NET)", 18);
+                        "Steady-state outbound connect() is open without Network unveil or Metadata SSRF guard!",
+                        "Add 'VPATCH_NET_UNVEIL <ip>:<port>' or 'VPATCH_TRIPWIRE_NET 169.254.169.254:0'", 18);
         } else {
             add_finding(ctx, SEV_GUARDED, "Cloud Metadata SSRF",
-                        "Outbound connect() active, guarded by Zero-TOCTOU VPATCH_NET_DENY (169.254.169.254).",
+                        "Outbound connect() active, guarded by Zero-TOCTOU Metadata SSRF block (169.254.169.254).",
                         NULL, 0);
         }
     }
@@ -525,7 +544,7 @@ static void evaluate_posture(struct audit_ctx *ctx) {
             const char *sf = ctx->sensitive_files[i];
             if (is_covered_by_vpatch_deny(ctx, sf)) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "Sensitive file '%.140s' in RootFS is shielded by VPATCH_PATH_DENY.", sf);
+                snprintf(msg, sizeof(msg), "Sensitive/decoy file '%.130s' in RootFS is shielded by VPatch/Tripwire.", sf);
                 add_finding(ctx, SEV_GUARDED, "Virtual Patch Shield", msg, NULL, 0);
             } else {
                 char msg[256], fix[256];
@@ -565,6 +584,14 @@ static void evaluate_posture(struct audit_ctx *ctx) {
         add_finding(ctx, SEV_GUARDED, "Secret Memory Vault",
                     "OpenBSD-style privsep & Phase-2 memfd_secret evaporation active (libaegis_privsep.so).",
                     NULL, 0);
+    }
+
+    if (ctx->has_vpatch_bin && ctx->vp_tripwire_count > 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "%zu deception tripwire(s) armed -> dynamic Phase-3 Lockdown (EROFS + ENETDOWN) on probe.",
+                 ctx->vp_tripwire_count);
+        add_finding(ctx, SEV_GUARDED, "Phase-3 Active Tripwire", msg, NULL, 0);
     }
 
     /* [7] 端末コマンド注入 (ioctl TIOCSTI) & 危険システムコール */
@@ -620,9 +647,11 @@ static void print_human_report(const struct audit_ctx *ctx, const char *rootfs) 
                ctx->p2_freeze_code ? "LOCKED" : "OPEN");
     }
     printf("\n");
-    printf("[Boundary] VPatcher  : %s | Loaded Rules: %zu %s%s%s\n",
+    printf("[Boundary] VPatcher  : %s | Loaded Rules: %zu (Unveil:%zu, Tripwires:%zu) %s%s%s\n",
            ctx->has_vpatch_bin ? "BUNDLED" : "ABSENT",
            ctx->vp_total_rules,
+           ctx->vp_net_unveil_count,
+           ctx->vp_tripwire_count,
            ctx->vpatch_loaded ? "(" : "(no vpatch file loaded",
            ctx->vpatch_loaded ? ctx->vpatch_src : "",
            ")");
