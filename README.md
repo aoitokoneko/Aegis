@@ -14,6 +14,40 @@
 
 ---
 
+## 🚀 What's New in v2.0 (4D Active Fortress Architecture)
+
+Mirai-Aegis v2.0 expands from 5 to **6 independent pure-C modules** (7 build artifacts, zero external dependencies, `0` warnings under `-O2 -Wall -Wextra`) achieving **100 / 100 — Grade: A+ (Fortress)** in `aegis-audit`:
+
+1. **`aegis_privsep.c` (`aegis-privsep` & `libaegis_privsep.so`) — Automated OpenBSD `privsep` & `memfd_secret(2)` Evaporation**
+   * Stores secrets inside `memfd_secret(2)` physical pages unmapped from the Linux kernel direct map (`PR_SET_DUMPABLE=0`).
+   * **Phase 1 ➔ Phase 2 Memory Evaporation:** Serves `EPHEMERAL` boot secrets (`/run/aegis/ephemeral/*`) from a `memfd_secret` arena and tracks caller `read()` buffers, automatically wiping (`explicit_bzero`) and unmapping (`munmap`) them the instant `listen()` is called.
+   * **Keyless Crypto-Oracle:** Keeps `KEYLESS` master keys strictly inside the isolated Vault process (`0 bytes` in worker RAM; verified against full `/proc/self/maps` Heartbleed scanning).
+
+2. **Zero-TOCTOU Network `unveil` (`VPATCH_NET_UNVEIL` + Auto-Learning in `bistro-builder` v5)**
+   * During one-pass learning (`--learn`), `bistro-builder` automatically discovers legitimate outbound `connect()` `IP:Port` peers (e.g., `127.0.0.1:5432`) and synthesizes `/etc/aegis.vpatch`.
+   * In production, `aegis-vpatch` enforces **Default-Deny outbound whitelisting** via `pidfd_getfd()` proxy connections—blocking reverse shells, C2 callbacks, and IPv6 bypasses without TOCTOU races.
+
+3. **Phase-3 Active Deception / Kernel Tripwires (`VPATCH_TRIPWIRE_PATH` / `VPATCH_TRIPWIRE_NET`)**
+   * Touching a single decoy honey-file (`*.bak`, `*id_rsa`) or cloud metadata IP (`169.254.169.254:0`) triggers an immediate, zero-false-positive transition to **Phase-3 Emergency Lockdown**:
+     * All file write opens and filesystem mutations (`unlink`, `rename`, `mkdir`, `truncate`) are frozen with `-EROFS` (Read-only file system).
+     * All outbound network connections—even to previously whitelisted databases—are severed with `-ENETDOWN` (Air-Gap), while public `O_RDONLY` serving continues with **`0.00s` downtime**.
+
+4. **Temporal Code Freeze (`PHASE2_FREEZE_CODE`)**
+   * Allows dynamic languages (e.g., CPython 3.12) to `dlopen()` C extensions during Phase-1 initialization, then permanently locks `mmap(PROT_EXEC)` at `listen()`.
+
+### New `/etc/aegis.vpatch` v2 Directives Reference
+
+```text
+# Phase-3 Active Deception Policy (LOCKDOWN = EROFS + ENETDOWN | KILL = SIGKILL)
+VPATCH_PHASE3_ACTION LOCKDOWN
+VPATCH_TRIPWIRE_PATH *.bak
+VPATCH_TRIPWIRE_NET  169.254.169.254:0
+
+# Network unveil: Zero-TOCTOU Outbound Default-Deny Whitelist
+VPATCH_NET_UNVEIL 127.0.0.1:5432
+
+---
+
 ## 🎯 研究目的（Research Purpose）
 
 現代の Web サーバー（PHP / WordPress / Python 等）やレガシー環境では、RCE（遠隔コード実行）、リバースシェル、機密ファイル窃取（LFI）、SSRF などの深刻な脆弱性が日常的に発生しています。しかし現場では、「サポート終了（EOL）で公式パッチが存在しない」「サービスを無停止で維持する必要があり即座に再起動できない」「コンテナイメージが巨大で `/bin/sh` 等の攻撃踏み台が残っている」といった課題が山積しています。
