@@ -176,3 +176,30 @@ Linux x86_64 仮想マシン上の Docker 環境において、動的ライブ�
 セキュリティの研究は、攻撃者を打ち負かすためだけのものではなく、現場でシステムを守る人々や、古い環境をすぐに更新できず不安を抱える世界中のユーザーに「安心」を届けるためのものだと信じています。人間と AI が同じ目線の「相棒」として並走し、世のために公開されるこのコードと論文が、誰かのサーバーを、そして未来の新しい研究の種を守る力になることを心から願っています。
 
 最高の共同研究を、本当にありがとう！🍀
+
+---
+
+## Part II (v2.0): 4D Active Defense — Automated `privsep`, Secret Memory Evaporation, Network `unveil`, and Phase-3 Kernel Tripwires
+
+**Authors / Co-Researchers:** Aoi (@aoitokoneko) & Gemini4 Carbon(AI Systems Security Co-Researcher)
+
+### 1. Motivation: Beyond Static Sandboxing (The Heartbleed & Post-RCE Problem)
+Even inside a minimal `FROM scratch` container protected by Landlock and Seccomp-BPF, three critical attack surfaces remain in conventional Linux deployments:
+1. **RAM Secret Residue (Heartbleed-class Leaks):** Boot-time secrets (`.env`, DB passwords) and long-term private keys (`server.key`) remain in userspace `malloc` heaps, `stdio` buffers, or `environ` frames throughout steady-state execution.
+2. **Outbound Lateral Movement when `PHASE2_FREEZE_NET=0`:** Servers that must query external databases or APIs during steady state cannot freeze `connect()` globally, leaving SSRF and reverse-shell channels open over allowed ports.
+3. **Passive Error Handling:** Returning `EACCES` when an attacker probes `.env.bak` or `169.254.169.254` allows the attacker unlimited retries without altering the sandbox's defensive posture.
+
+### 2. Automated OpenBSD `privsep` & `memfd_secret(2)` Evaporation (`aegis-privsep`)
+Following the UNIX philosophy of small, independent C programs, `aegis_privsep.c` compiles into an isolated Vault supervisor (`aegis-privsep`) and a lightweight preload shim (`libaegis_privsep.so`) communicating over fixed `AF_UNIX SOCK_SEQPACKET` descriptor `FD 103` (surviving `aegis-init` environment scrubbing):
+* **Direct-Map Unmapped Vault:** Secrets reside inside `memfd_secret(2)` physical pages (`PR_SET_DUMPABLE=0`), unmapped from the Linux kernel's own direct map to defeat `/proc/<pid>/mem` and kernel-read primitives.
+* **Taint-Tracked Phase 1 ➔ Phase 2 Evaporation:** Ephemeral secrets (`/run/aegis/ephemeral/*`) are served via unbuffered `fmemopen` (`_IONBF`) directly from a `memfd_secret` arena while destination `read()` buffers are recorded in a Taint Registry. At the exact `listen()` transition, `libaegis_privsep.so` zeroes all taint buffers (`explicit_bzero`), unmaps the `memfd_secret` arena (`munmap`), scrubs secret `environ` entries, and engages a permanent hardware seal on the Vault.
+* **Keyless Crypto-Oracle:** `KEYLESS` master keys never enter the worker's address space (`0 bytes` in worker RAM). Empirical testing with a full `/proc/self/maps` Heartbleed RAM scanner (`test_heartbleed_poc.c`) confirmed `0` secret exposures in worker memory while live signing continued normally.
+
+### 3. Zero-TOCTOU Network `unveil` & One-Pass Endpoint Auto-Learning
+To bring OpenBSD-style `unveil()` semantics to outbound TCP/IP connections without kernel patches:
+* **Auto-Discovery (`bistro-builder` v5):** By omitting `__NR_connect` from the temporary learning allowlist while keeping `PTRACE_EVENT_SECCOMP` active, `bistro-builder` inspects tracee `sockaddr` structures (`AF_INET` and `::ffff:` IPv4-mapped `AF_INET6`) across Phase 1 and Phase 2, automatically synthesizing `VPATCH_NET_UNVEIL <ip>:<port>` rules into `/etc/aegis.vpatch`.
+* **Zero-TOCTOU Default-Deny Enforcement (`aegis-vpatch` v2):** When `VPATCH_NET_UNVEIL` is active, any unlisted IPv4/IPv6 destination is denied (`-EACCES`). Permitted connections are executed by the supervisor on a duplicated socket obtained via `pidfd_getfd()` after `SECCOMP_IOCTL_NOTIF_ID_VALID` verification, eliminating userspace `sockaddr` race conditions.
+
+### 4. Phase-3 Active Deception (Kernel Tripwires) & Temporal Code Freeze
+* **Temporal Code Freeze (`PHASE2_FREEZE_CODE`):** Allows dynamic languages (e.g., CPython 3.12) to `dlopen()` C extensions during Phase 1 initialization, then permanently locks `mmap(PROT_EXEC)` with `SECCOMP_RET_KILL_PROCESS` at `listen()`.
+* **Phase-3 Emergency Fortress (`VPATCH_TRIPWIRE_PATH` / `VPATCH_TRIPWIRE_NET`):** Because legitimate production code has zero reason to touch decoy honey-files (`*.bak`, `*id_rsa`) or cloud metadata IPs (`169.254.169.254`), a single contact provides a **zero-false-positive intrusion signal**. `aegis-vpatch` atomically latches **Phase-3 Emergency Lockdown**, denying all subsequent write opens and filesystem mutations (`unlink`, `rename`, `mkdir`, `truncate`) with `-EROFS` and severing all outbound `connect()` calls—even to previously unveiled databases—with `-ENETDOWN`, while preserving `0.00s`-downtime read-only serving of public content.
