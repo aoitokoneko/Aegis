@@ -1,8 +1,12 @@
 /**
  * ============================================================================
- * File: aegis_vpatch.c (BistroHardened Modular Dynamic Virtual Patcher)
+ * File: aegis_vpatch.c (BistroHardened Modular Dynamic Virtual Patcher v2)
  * SPDX-License-Identifier: Apache-2.0
  * Role: Outer Chain-Loader wrapping /bin/aegis-init (Zero code merge required)
+ * Features:
+ *   - Zero-TOCTOU Live Virtual Patching (ADDFD + pidfd_getfd + SIGHUP reload)
+ *   - Network unveil: Default-Deny Outbound IP:Port Whitelist (VPATCH_NET_UNVEIL)
+ *   - Phase 3 Active Deception: Kernel Tripwire -> Instant Read-Only & Air-Gap
  * Build: gcc -O2 -Wall -Wextra -pthread aegis_vpatch.c -o aegis-vpatch
  * Usage: /bin/aegis-vpatch [--vpatch <file>] /bin/aegis-init </abs/target> [args...]
  * ============================================================================
@@ -12,6 +16,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 #include <unistd.h>
@@ -61,19 +66,28 @@ extern char **environ;
 #define DEFAULT_POLICY_PATH "/etc/aegis.policy"
 #define DEFAULT_VPATCH_PATH "/etc/aegis.vpatch"
 #define RATCHET_SO_PATH     "/lib/libaegis_ratchet.so"
+#define PRIVSEP_SO_PATH     "/lib/libaegis_privsep.so"
 #define MAX_BPF_INSNS       512
 #define MAX_VPATCH_RULES    256
 
 /* ============================================================================
- * 1. Virtual Patch ルール構造体 (SIGHUP アトミック更新用)
+ * 1. Virtual Patch ルール構造体 (SIGHUP アトミック更新 + Phase 3 Tripwire 対応)
  * ============================================================================ */
 enum vpatch_type {
     VP_PATH_DENY = 1,
     VP_PATH_REDIR,
     VP_NET_DENY,
+    VP_NET_UNVEIL,
+    VP_TRIPWIRE_PATH,
+    VP_TRIPWIRE_NET,
     VP_ORIGIN_ONLY,
     VP_SITE_DENY,
     VP_ARG_DENY,
+};
+
+enum phase3_action {
+    P3_ACTION_LOCKDOWN = 0, /* Read-Only (EROFS) + Network Air-Gap (ENETDOWN) */
+    P3_ACTION_KILL     = 1, /* Immediate SIGKILL of compromised worker */
 };
 
 struct vpatch_rule {
@@ -94,6 +108,8 @@ struct vpatch_table {
     size_t             count;
     bool               has_path_rules;
     bool               has_net_rules;
+    bool               has_net_unveil;
+    enum phase3_action p3_action;
 };
 
 static pthread_rwlock_t     g_vp_lock          = PTHREAD_RWLOCK_INITIALIZER;
@@ -101,7 +117,8 @@ static struct vpatch_table *g_vp_table         = NULL;
 static const char          *g_policy_path      = DEFAULT_POLICY_PATH;
 static const char          *g_vpatch_path      = DEFAULT_VPATCH_PATH;
 static pid_t                g_child_pid        = -1;
-static int                  g_arm_exec_target  = 2; /* aegis-init経由なら2回目、直接なら1回目のexecveでArm */
+static int                  g_arm_exec_target  = 2;
+static atomic_bool          g_phase3_lockdown  = false;
 
 /* ============================================================================
  * 2. カーネル Syscall ラッパー & 安全文字列ヘルパ
@@ -127,9 +144,55 @@ static int path_copy(char *dst, size_t dst_sz, const char *src) {
     return (n < 0 || (size_t)n >= dst_sz) ? -1 : 0;
 }
 
+static bool is_write_open_flags(int flags) {
+    if ((flags & O_ACCMODE) != O_RDONLY) return true;
+    if (flags & (O_CREAT | O_TRUNC | O_APPEND)) return true;
+#ifdef __O_TMPFILE
+    if (flags & __O_TMPFILE) return true;
+#endif
+    return false;
+}
+
+static bool is_fs_mutation_syscall(int nr) {
+    switch (nr) {
+    case __NR_creat:
+    case __NR_unlink:
+    case __NR_unlinkat:
+    case __NR_rename:
+    case __NR_renameat:
+#ifdef __NR_renameat2
+    case __NR_renameat2:
+#endif
+    case __NR_mkdir:
+    case __NR_mkdirat:
+    case __NR_rmdir:
+    case __NR_truncate:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void engage_phase3_tripwire(pid_t offending_pid, enum phase3_action act, const char *reason) {
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&g_phase3_lockdown, &expected, true)) {
+        fprintf(stderr,
+                "\n[!!! AEGIS PHASE-3 EMERGENCY LOCKDOWN ENGAGED !!!]\n"
+                "  Trigger : %s (PID %d)\n"
+                "  Action  : %s\n\n",
+                reason, (int)offending_pid,
+                (act == P3_ACTION_KILL)
+                    ? "Immediate SIGKILL termination"
+                    : "Dynamic Read-Only FS (EROFS) + Outbound Network Air-Gap (ENETDOWN)");
+    }
+    if (act == P3_ACTION_KILL) {
+        if (offending_pid > 1) kill(offending_pid, SIGKILL);
+        if (g_child_pid > 1)   kill(g_child_pid, SIGKILL);
+    }
+}
+
 /* ============================================================================
  * 3. Confused Deputy 防止: Landlocked Opener 専用スレッド
- *    /etc/aegis.policy と同一の Landlock 制約下でターゲットの openat を代行する
  * ============================================================================ */
 struct opener_ipc {
     pthread_mutex_t mtx;
@@ -205,6 +268,7 @@ static int build_opener_ruleset_from_policy(const char *policy_path, const char 
     }
 
     if (access(RATCHET_SO_PATH, R_OK) == 0) add_landlock_path(ruleset_fd, RATCHET_SO_PATH, rx);
+    if (access(PRIVSEP_SO_PATH, R_OK) == 0) add_landlock_path(ruleset_fd, PRIVSEP_SO_PATH, rx);
     if (real_target && real_target[0] == '/') add_landlock_path(ruleset_fd, real_target, rx);
     return ruleset_fd;
 }
@@ -254,12 +318,32 @@ static int openat_as_landlocked_child(int dfd, const char *path, int flags, mode
 /* ============================================================================
  * 4. Virtual Patch パーサ & SIGHUP ホットリローダ
  * ============================================================================ */
+static bool parse_ipv4_port(const char *spec_in, uint32_t *out_ip, uint16_t *out_port) {
+    char spec[128] = {0};
+    if (sscanf(spec_in, "%127s", spec) != 1) return false;
+    char *colon = strchr(spec, ':');
+    if (!colon) return false;
+    *colon = '\0';
+    uint16_t port = (uint16_t)strtoul(colon + 1, NULL, 10);
+    struct in_addr addr;
+    if (strcmp(spec, "*") == 0 || strcmp(spec, "0.0.0.0") == 0) {
+        *out_ip = 0;
+    } else if (inet_pton(AF_INET, spec, &addr) == 1) {
+        *out_ip = addr.s_addr;
+    } else {
+        return false;
+    }
+    *out_port = htons(port);
+    return true;
+}
+
 static bool reload_vpatch_table(const char *path) {
     FILE *fp = fopen(path, "r");
     if (!fp) return false;
 
     struct vpatch_table *nt = calloc(1, sizeof(*nt));
     if (!nt) { fclose(fp); return false; }
+    nt->p3_action = P3_ACTION_LOCKDOWN;
 
     char line[2048];
     while (fgets(line, sizeof(line), fp) && nt->count < MAX_VPATCH_RULES) {
@@ -269,8 +353,17 @@ static bool reload_vpatch_table(const char *path) {
         if (*p == '\0' || *p == '#') continue;
 
         struct vpatch_rule *r = &nt->rules[nt->count];
-        if (sscanf(p, "VPATCH_PATH_DENY %4095s", r->str_a) == 1) {
+        char mode_str[32] = {0};
+
+        if (sscanf(p, "VPATCH_PHASE3_ACTION %31s", mode_str) == 1) {
+            if (strcmp(mode_str, "KILL") == 0) nt->p3_action = P3_ACTION_KILL;
+            else                               nt->p3_action = P3_ACTION_LOCKDOWN;
+        } else if (sscanf(p, "VPATCH_PATH_DENY %4095s", r->str_a) == 1) {
             r->type = VP_PATH_DENY;
+            nt->has_path_rules = true;
+            nt->count++;
+        } else if (sscanf(p, "VPATCH_TRIPWIRE_PATH %4095s", r->str_a) == 1) {
+            r->type = VP_TRIPWIRE_PATH;
             nt->has_path_rules = true;
             nt->count++;
         } else if (sscanf(p, "VPATCH_PATH_REDIR %4095s %4095s", r->str_a, r->str_b) == 2) {
@@ -278,21 +371,23 @@ static bool reload_vpatch_table(const char *path) {
             nt->has_path_rules = true;
             nt->count++;
         } else if (strncmp(p, "VPATCH_NET_DENY ", 16) == 0) {
-            char spec[128] = {0};
-            if (sscanf(p + 16, "%127s", spec) == 1) {
-                char *colon = strchr(spec, ':');
-                if (colon) {
-                    *colon = '\0';
-                    uint16_t port = (uint16_t)strtoul(colon + 1, NULL, 10);
-                    struct in_addr addr;
-                    if (inet_pton(AF_INET, spec, &addr) == 1) {
-                        r->type    = VP_NET_DENY;
-                        r->ipv4_be = addr.s_addr;
-                        r->port_be = htons(port);
-                        nt->has_net_rules = true;
-                        nt->count++;
-                    }
-                }
+            if (parse_ipv4_port(p + 16, &r->ipv4_be, &r->port_be)) {
+                r->type = VP_NET_DENY;
+                nt->has_net_rules = true;
+                nt->count++;
+            }
+        } else if (strncmp(p, "VPATCH_NET_UNVEIL ", 18) == 0) {
+            if (parse_ipv4_port(p + 18, &r->ipv4_be, &r->port_be)) {
+                r->type = VP_NET_UNVEIL;
+                nt->has_net_rules  = true;
+                nt->has_net_unveil = true;
+                nt->count++;
+            }
+        } else if (strncmp(p, "VPATCH_TRIPWIRE_NET ", 20) == 0) {
+            if (parse_ipv4_port(p + 20, &r->ipv4_be, &r->port_be)) {
+                r->type = VP_TRIPWIRE_NET;
+                nt->has_net_rules = true;
+                nt->count++;
             }
         } else if (sscanf(p, "VPATCH_ORIGIN_ONLY %d %4095s", &r->syscall_nr, r->str_a) == 2) {
             r->type = VP_ORIGIN_ONLY;
@@ -317,7 +412,8 @@ static bool reload_vpatch_table(const char *path) {
     pthread_rwlock_unlock(&g_vp_lock);
     free(old);
 
-    fprintf(stderr, "[+] aegis-vpatch: active rules = %zu (from '%s')\n", nt->count, path);
+    fprintf(stderr, "[+] aegis-vpatch: active rules = %zu (net_unveil=%s, from '%s')\n",
+            nt->count, nt->has_net_unveil ? "ON" : "OFF", path);
     return true;
 }
 
@@ -405,20 +501,19 @@ static void normalize_lexical_path(const char *raw, char *out, size_t out_sz) {
 static bool match_path_pattern(const char *pat, const char *path) {
     size_t plen = strlen(pat), slen = strlen(path);
     if (plen > 1 && pat[0] == '*') {
-        /* Suffix match: e.g. <wildcard>.pem */
         const char *suf = pat + 1;
         size_t suflen = plen - 1;
         return (slen >= suflen && strcmp(path + slen - suflen, suf) == 0);
     }
     if (plen > 1 && pat[plen - 1] == '*') {
-        /* Prefix match: e.g. /etc/secret/<wildcard> */
         return (strncmp(path, pat, plen - 1) == 0);
     }
     return (strcmp(pat, path) == 0);
 }
 
 /* ============================================================================
- * 6. seccomp_unotify メディエーションループ (2段階Arm + Zero-TOCTOU強制)
+ * 6. seccomp_unotify メディエーションループ
+ *    (2段階Arm + Zero-TOCTOU + Network unveil + Phase 3 Tripwire Lockdown)
  * ============================================================================ */
 static bool notif_id_still_valid(int listener_fd, uint64_t id) {
     return (ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0);
@@ -456,11 +551,21 @@ static void *vpatch_mediation_thread(void *arg) {
             continue;
         }
 
+        bool in_p3 = atomic_load(&g_phase3_lockdown);
+
+        /* [Phase 3 Fast-Path] ファイル改変・削除系 Syscall を Zero-TOCTOU で即時 EROFS 遮断 */
+        if (in_p3 && is_fs_mutation_syscall(nr)) {
+            fprintf(stderr, "[PHASE3-EROFS] Blocked filesystem mutation syscall nr=%d (pid=%u)\n", nr, req.pid);
+            send_notif_resp(listener_fd, req.id, 0, -EROFS, 0);
+            continue;
+        }
+
         bool blocked   = false;
         int  block_err = -EACCES;
 
         pthread_rwlock_rdlock(&g_vp_lock);
         const struct vpatch_table *vt = g_vp_table;
+        enum phase3_action p3_act = vt ? vt->p3_action : P3_ACTION_LOCKDOWN;
 
         /* [A] スカラー引数パッチ & RIP Call-Site オフセット検証 */
         if (vt && vt->count > 0) {
@@ -506,12 +611,28 @@ static void *vpatch_mediation_thread(void *arg) {
             continue;
         }
 
-        /* [B] ファイル系仮想パッチ (Zero-TOCTOU ADDFD + Landlocked Opener) */
-        if ((nr == __NR_open || nr == __NR_openat) && vt && vt->has_path_rules) {
+        /* [B] ファイル系仮想パッチ & Phase 3 トリップワイヤー / 書き込み凍結 */
+        if ((nr == __NR_open || nr == __NR_openat) && (in_p3 || (vt && vt->has_path_rules))) {
             int      tracee_dfd = (nr == __NR_open) ? AT_FDCWD : (int)req.data.args[0];
             uint64_t path_ptr   = (nr == __NR_open) ? req.data.args[0] : req.data.args[1];
             int      flags      = (nr == __NR_open) ? (int)req.data.args[1] : (int)req.data.args[2];
             mode_t   mode       = (nr == __NR_open) ? (mode_t)req.data.args[2] : (mode_t)req.data.args[3];
+
+            /* Phase 3 発動中は一切の書き込みオープン (O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND) を即時 EROFS 遮断 */
+            if (in_p3 && is_write_open_flags(flags)) {
+                pthread_rwlock_unlock(&g_vp_lock);
+                fprintf(stderr, "[PHASE3-EROFS] Write open denied in Emergency Lockdown (pid=%u flags=0x%x)\n",
+                        req.pid, (unsigned int)flags);
+                send_notif_resp(listener_fd, req.id, 0, -EROFS, 0);
+                continue;
+            }
+
+            /* もし Phase 3 中の純粋な読み取り (O_RDONLY) で、パスルールが無ければそのまま通過 */
+            if (!vt || !vt->has_path_rules) {
+                pthread_rwlock_unlock(&g_vp_lock);
+                send_notif_resp(listener_fd, req.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
+                continue;
+            }
 
             int pidfd = sys_pidfd_open((pid_t)req.pid, 0);
             char raw_path[PATH_MAX];
@@ -556,16 +677,28 @@ static void *vpatch_mediation_thread(void *arg) {
             normalize_lexical_path(combined, norm_path, sizeof(norm_path));
 
             const char *redir_target = NULL;
+            bool tripwire_hit = false;
             for (size_t i = 0; i < vt->count; i++) {
                 const struct vpatch_rule *r = &vt->rules[i];
-                if (r->type == VP_PATH_DENY && match_path_pattern(r->str_a, norm_path)) {
+                if (r->type == VP_TRIPWIRE_PATH && match_path_pattern(r->str_a, norm_path)) {
+                    tripwire_hit = true;
+                    blocked      = true;
+                    break;
+                } else if (r->type == VP_PATH_DENY && match_path_pattern(r->str_a, norm_path)) {
                     fprintf(stderr, "[VPATCH-BLOCK] Path virtual patch denied '%s'\n", norm_path);
-                    blocked = true; break;
+                    blocked = true;
+                    break;
                 } else if (r->type == VP_PATH_REDIR && match_path_pattern(r->str_a, norm_path)) {
                     redir_target = r->str_b;
                     fprintf(stderr, "[VPATCH-REDIR] '%s' -> '%s'\n", norm_path, redir_target);
                     break;
                 }
+            }
+
+            if (tripwire_hit) {
+                char reason[256];
+                snprintf(reason, sizeof(reason), "Decoy Honey-File Tripwire touched: '%.180s'", norm_path);
+                engage_phase3_tripwire((pid_t)req.pid, p3_act, reason);
             }
 
             int opened_fd = -1, open_err = EACCES;
@@ -605,8 +738,8 @@ static void *vpatch_mediation_thread(void *arg) {
             continue;
         }
 
-        /* [C] ネットワーク SSRF 仮想パッチ (Zero-TOCTOU pidfd_getfd connect) */
-        if (nr == __NR_connect && vt && vt->has_net_rules) {
+        /* [C] ネットワーク版 unveil (Default-Deny) & SSRF トリップワイヤー & Phase 3 エアギャップ */
+        if (nr == __NR_connect && (in_p3 || (vt && vt->has_net_rules))) {
             int       tracee_sfd = (int)req.data.args[0];
             uint64_t  addr_ptr   = req.data.args[1];
             socklen_t addr_len   = (socklen_t)req.data.args[2];
@@ -621,6 +754,15 @@ static void *vpatch_mediation_thread(void *arg) {
                 if (pidfd >= 0) close(pidfd);
                 pthread_rwlock_unlock(&g_vp_lock);
                 send_notif_resp(listener_fd, req.id, 0, -EFAULT, 0);
+                continue;
+            }
+
+            /* Phase 3 発動中は外部 IP ネットワーク (AF_INET/AF_INET6) 接続を無条件でエアギャップ遮断 (ENETDOWN) */
+            if (in_p3 && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
+                pthread_rwlock_unlock(&g_vp_lock);
+                close(pidfd);
+                fprintf(stderr, "[PHASE3-AIRGAP] Outbound connect severed in Emergency Lockdown (pid=%u)\n", req.pid);
+                send_notif_resp(listener_fd, req.id, 0, -ENETDOWN, 0);
                 continue;
             }
 
@@ -639,25 +781,57 @@ static void *vpatch_mediation_thread(void *arg) {
                 }
             }
 
-            if (has_v4) {
+            int net_err = EACCES;
+            if (vt && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
+                bool unveiled_ok = false;
+                bool tripwire_hit = false;
+
                 for (size_t i = 0; i < vt->count; i++) {
                     const struct vpatch_rule *r = &vt->rules[i];
-                    if (r->type == VP_NET_DENY &&
-                        (r->ipv4_be == 0 || r->ipv4_be == dst_ip) &&
-                        (r->port_be == 0 || r->port_be == dst_port)) {
+                    if (!has_v4) continue;
+
+                    bool ip_match   = (r->ipv4_be == 0 || r->ipv4_be == dst_ip);
+                    bool port_match = (r->port_be == 0 || r->port_be == dst_port);
+                    if (!ip_match || !port_match) continue;
+
+                    if (r->type == VP_TRIPWIRE_NET) {
+                        tripwire_hit = true;
+                        blocked      = true;
+                        break;
+                    } else if (r->type == VP_NET_DENY) {
                         char ip_str[INET_ADDRSTRLEN];
                         inet_ntop(AF_INET, &dst_ip, ip_str, sizeof(ip_str));
                         fprintf(stderr, "[VPATCH-BLOCK] SSRF virtual patch denied %s:%u\n",
                                 ip_str, ntohs(dst_port));
-                        blocked = true; break;
+                        blocked = true;
+                        break;
+                    } else if (r->type == VP_NET_UNVEIL) {
+                        unveiled_ok = true;
                     }
+                }
+
+                if (tripwire_hit) {
+                    char ip_str[INET_ADDRSTRLEN] = "unknown";
+                    if (has_v4) inet_ntop(AF_INET, &dst_ip, ip_str, sizeof(ip_str));
+                    char reason[256];
+                    snprintf(reason, sizeof(reason), "Honey-IP / Metadata Tripwire touched: %s:%u",
+                             ip_str, ntohs(dst_port));
+                    engage_phase3_tripwire((pid_t)req.pid, p3_act, reason);
+                    net_err = ENETDOWN;
+                } else if (!blocked && vt->has_net_unveil && !unveiled_ok) {
+                    /* Network unveil: Default-Deny any IPv4 or IPv6 destination not on whitelist! */
+                    char ip_str[INET_ADDRSTRLEN] = "ipv6/unlisted";
+                    if (has_v4) inet_ntop(AF_INET, &dst_ip, ip_str, sizeof(ip_str));
+                    fprintf(stderr, "[NET-UNVEIL-DENY] Default-Deny blocked unlisted endpoint %s:%u (pid=%u)\n",
+                            ip_str, ntohs(dst_port), req.pid);
+                    blocked = true;
                 }
             }
             pthread_rwlock_unlock(&g_vp_lock);
 
             if (blocked) {
                 close(pidfd);
-                send_notif_resp(listener_fd, req.id, 0, -EACCES, 0);
+                send_notif_resp(listener_fd, req.id, 0, -net_err, 0);
                 continue;
             }
 
@@ -684,7 +858,7 @@ static void *vpatch_mediation_thread(void *arg) {
 }
 
 /* ============================================================================
- * 7. 軽量チェイン専用 BPF 構築 (Default-Deny や W^X は内側の aegis-init に委譲)
+ * 7. 軽量チェイン専用 BPF 構築
  * ============================================================================ */
 static void bpf_emit(struct sock_filter *buf, size_t *idx, struct sock_filter insn) {
     if (*idx >= MAX_BPF_INSNS) _exit(EXIT_FAILURE);
@@ -707,12 +881,24 @@ static int install_vpatch_listener_bpf(void) {
     bpf_emit(f, &n, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, __X32_SYSCALL_BIT, 0, 1));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 
-    /* コントロールプレーン Syscall のみを USER_NOTIF へルーティング */
+    /* コントロールプレーン & Phase 3 ファイル改変遮断対象 Syscall を USER_NOTIF へルーティング */
     bpf_notif_nr(f, &n, __NR_execve);
     bpf_notif_nr(f, &n, __NR_open);
     bpf_notif_nr(f, &n, __NR_openat);
     bpf_notif_nr(f, &n, __NR_ioctl);
     bpf_notif_nr(f, &n, __NR_connect);
+    bpf_notif_nr(f, &n, __NR_creat);
+    bpf_notif_nr(f, &n, __NR_unlink);
+    bpf_notif_nr(f, &n, __NR_unlinkat);
+    bpf_notif_nr(f, &n, __NR_rename);
+    bpf_notif_nr(f, &n, __NR_renameat);
+#ifdef __NR_renameat2
+    bpf_notif_nr(f, &n, __NR_renameat2);
+#endif
+    bpf_notif_nr(f, &n, __NR_mkdir);
+    bpf_notif_nr(f, &n, __NR_mkdirat);
+    bpf_notif_nr(f, &n, __NR_rmdir);
+    bpf_notif_nr(f, &n, __NR_truncate);
 
     pthread_rwlock_rdlock(&g_vp_lock);
     if (g_vp_table) {
@@ -723,7 +909,6 @@ static int install_vpatch_listener_bpf(void) {
     }
     pthread_rwlock_unlock(&g_vp_lock);
 
-    /* 残りのシステムコールは内側の aegis-init + libaegis_ratchet.so のフィルタに委ねる */
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
     struct sock_fprog prog = { .len = (unsigned short)n, .filter = f };
@@ -789,7 +974,6 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    /* aegis-init をラップしている場合は 2回目の execve で Arm、直接起動なら 1回目で Arm */
     const char *real_target = argv[idx];
     if (ends_with(argv[idx], "aegis-init") && idx + 1 < argc) {
         g_arm_exec_target = 2;
@@ -843,6 +1027,7 @@ int main(int argc, char *argv[]) {
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGHUP);
+    sigaddset(&mask, SIGUSR1);
     sigaddset(&mask, SIGCHLD);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
 
@@ -863,6 +1048,9 @@ int main(int argc, char *argv[]) {
         if (sigwait(&mask, &sig) != 0) continue;
         if (sig == SIGHUP) {
             reload_vpatch_table(g_vpatch_path);
+        } else if (sig == SIGUSR1) {
+            atomic_store(&g_phase3_lockdown, false);
+            fprintf(stderr, "[+] aegis-vpatch: Phase-3 Lockdown manually cleared via SIGUSR1\n");
         } else if (sig == SIGCHLD) {
             int status = 0;
             if (waitpid(g_child_pid, &status, WNOHANG) == g_child_pid) {
