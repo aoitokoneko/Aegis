@@ -1,12 +1,15 @@
 /**
  * ============================================================================
- * File: bistro_hardened_builder.c (Universal Hardened Container Builder v5)
+ * File: bistro_hardened_builder.c (Universal Hardened Container Builder v6)
  * SPDX-License-Identifier: Apache-2.0
- * Features:
- *   - Non-executing ELF64 static BFS dependency resolver (PT_INTERP/DT_NEEDED)
- *   - One-Pass ptrace + SECCOMP_RET_TRACE auto-learner (Phase 1 & Phase 2)
- *   - Auto-learns PHASE2_FREEZE_CODE & outbound connect() endpoints (NET_UNVEIL)
- *   - Auto-synthesizes /etc/aegis.policy & /etc/aegis.vpatch (Phase-3 Tripwires)
+ * Audit Fixes:
+ *   - [2-1] Move *.bak/*.swp/*id_rsa to VPATCH_PATH_DENY and use dedicated
+ *           non-web-routable /etc/.aegis_canary_secret for Phase-3 Tripwire
+ *           to prevent 1-request remote DoS via URL scanners
+ *   - [3-1] Fix rootfs-relative stat() in save_policy(), add native IPv6
+ *           ([::1]:port) learning & 127.0.0.53:53 stub skip, preserve symlinks
+ *           via lstat() in copy_tree_to_rootfs(), and reap child on ptrace err
+ *   - [3-2] Make libaegis_privsep.so injection explicit via --with-privsep
  * Build: gcc -O2 -Wall -Wextra bistro_hardened_builder.c -o bistro-builder
  * ============================================================================
  */
@@ -55,7 +58,7 @@ static const char *LIB_SEARCH_DIRS[] = {
     NULL
 };
 
-/* 安全な文字列コピー・パス結合ヘルパー (切り詰め検査付き・Warning完全排除) */
+/* Safe string copy & join helpers (zero truncation warnings) */
 static int path_copy(char *dst, size_t dst_sz, const char *src) {
     int n = snprintf(dst, dst_sz, "%s", src);
     return (n < 0 || (size_t)n >= dst_sz) ? -1 : 0;
@@ -71,7 +74,6 @@ static int path_concat(char *dst, size_t dst_sz, const char *a, const char *b) {
     return (n < 0 || (size_t)n >= dst_sz) ? -1 : 0;
 }
 
-/* 動的伸長リスト */
 struct str_list {
     char **items;
     size_t count;
@@ -103,7 +105,6 @@ static bool sl_add(struct str_list *sl, const char *s) {
     return true;
 }
 
-/* ポリシー全体の状態保持 */
 struct policy_state {
     struct str_list rx_paths;
     struct str_list ro_paths;
@@ -112,11 +113,11 @@ struct policy_state {
     struct str_list net_unveil_peers;
     bool            syscalls[MAX_SYSCALL_NR];
     bool            allow_net;
-    /* Phase 0 -> Phase 1 (main突入時) */
+    /* Phase 0 -> Phase 1 (at main() entry) */
     bool            freeze_code;
     bool            freeze_execve;
     bool            freeze_tls;
-    /* Phase 1 -> Phase 2 (listen完了・定常ループ突入時) */
+    /* Phase 1 -> Phase 2 (after listen()) */
     bool            p2_on_listen;
     bool            p2_freeze_open;
     bool            p2_freeze_net;
@@ -124,7 +125,6 @@ struct policy_state {
     bool            p2_freeze_code;
 };
 
-/* ELF BFS キュー */
 static struct str_list g_elf_queue;
 static size_t          g_elf_head = 0;
 
@@ -206,13 +206,37 @@ static int copy_to_rootfs(const char *src_path, const char *rootfs, const char *
     return 0;
 }
 
+/* [Audit Fix 3-1c] Use lstat() so intra-directory symlinks are preserved cleanly */
 static int copy_tree_to_rootfs(const char *src, const char *rootfs, const char *dst_rel,
                                bool is_rx, int depth) {
     if (depth > 32) return 0;
     struct stat st;
-    if (stat(src, &st) < 0) {
-        fprintf(stderr, "[-] Cannot stat '%s': %s\n", src, strerror(errno));
+    if (lstat(src, &st) < 0) {
+        fprintf(stderr, "[-] Cannot lstat '%s': %s\n", src, strerror(errno));
         return -1;
+    }
+
+    if (S_ISLNK(st.st_mode)) {
+        char link_target[PATH_MAX];
+        ssize_t llen = readlink(src, link_target, sizeof(link_target) - 1);
+        if (llen < 0) return -1;
+        link_target[llen] = '\0';
+
+        char dst[PATH_MAX * 2 + 32];
+        char parent[PATH_MAX * 2 + 32];
+        if (path_concat(dst, sizeof(dst), rootfs, dst_rel) < 0) return -1;
+        if (path_copy(parent, sizeof(parent), dst) < 0) return -1;
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = '\0';
+            if (mkdir_p(parent, 0755) < 0) return -1;
+        }
+        (void)unlink(dst);
+        if (symlink(link_target, dst) < 0) {
+            fprintf(stderr, "[-] Cannot symlink '%s' -> '%s': %s\n", dst, link_target, strerror(errno));
+            return -1;
+        }
+        return 0;
     }
 
     if (S_ISREG(st.st_mode)) {
@@ -249,7 +273,7 @@ static int copy_tree_to_rootfs(const char *src, const char *rootfs, const char *
 }
 
 /* ============================================================================
- * 非実行 ELF64 静的パーサ (PT_INTERP / DT_NEEDED / DT_RPATH / DT_RUNPATH)
+ * Non-Executing ELF64 Static Parser (PT_INTERP / DT_NEEDED / RPATH / RUNPATH)
  * ============================================================================ */
 static const char *vma_to_ptr(const void *map, size_t file_size,
                               const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdr,
@@ -427,7 +451,7 @@ static int drain_elf_queue_into_rootfs(const char *rootfs_dir, struct policy_sta
 }
 
 /* ============================================================================
- * ポリシー & 仮想パッチ (aegis.vpatch) の自動合成
+ * Policy & Safe Canary Virtual Patch Synthesis
  * ============================================================================ */
 static bool covered_by_parent_dir(const struct str_list *dirs, const char *path) {
     for (size_t i = 0; i < dirs->count; i++) {
@@ -462,20 +486,24 @@ static void load_existing_policy(const char *policy_file, struct policy_state *p
         else if (strncmp(line, "PHASE2_FREEZE_CODE ", 19) == 0) pol->p2_freeze_code = (atoi(line + 19) != 0);
         else if (strncmp(line, "SYSCALL ", 8) == 0) {
             long nr = strtol(line + 8, NULL, 10);
+#ifdef __NR_openat2
+            if (nr == __NR_openat2) continue;
+#endif
             if (nr >= 0 && nr < MAX_SYSCALL_NR) pol->syscalls[nr] = true;
         }
     }
     fclose(fp);
 }
 
-static int save_policy(const char *policy_file, const struct policy_state *pol) {
+/* [Audit Fix 3-1a] Check stat() inside rootfs_dir rather than host '/' */
+static int save_policy(const char *rootfs_dir, const char *policy_file, const struct policy_state *pol) {
     FILE *pf = fopen(policy_file, "w");
     if (!pf) {
         perror("[-] Failed to write aegis.policy");
         return -1;
     }
 
-    fprintf(pf, "# Auto-generated by BistroHardened Builder v5\n");
+    fprintf(pf, "# Auto-generated by BistroHardened Builder v6\n");
     fprintf(pf, "# 1. Exact RX whitelist (Executables & Shared Libraries)\n");
     for (size_t i = 0; i < pol->rx_paths.count; i++) {
         fprintf(pf, "RX %s\n", pol->rx_paths.items[i]);
@@ -484,8 +512,12 @@ static int save_policy(const char *policy_file, const struct policy_state *pol) 
     if (pol->ro_paths.count > 0) {
         struct str_list ro_dirs = {0};
         for (size_t i = 0; i < pol->ro_paths.count; i++) {
+            char in_root[PATH_MAX * 2 + 32];
             struct stat st;
-            if (stat(pol->ro_paths.items[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (path_concat(in_root, sizeof(in_root), rootfs_dir, pol->ro_paths.items[i]) == 0 &&
+                stat(in_root, &st) == 0 && S_ISDIR(st.st_mode)) {
+                sl_add(&ro_dirs, pol->ro_paths.items[i]);
+            } else if (stat(pol->ro_paths.items[i], &st) == 0 && S_ISDIR(st.st_mode)) {
                 sl_add(&ro_dirs, pol->ro_paths.items[i]);
             }
         }
@@ -499,7 +531,7 @@ static int save_policy(const char *policy_file, const struct policy_state *pol) 
         }
     }
 
-    fprintf(pf, "\n# 3. Writable runtime paths (No execute permission)\n");
+    fprintf(pf, "\n# 3. Writable runtime paths (No execute or symlink permission)\n");
     for (size_t i = 0; i < pol->rw_paths.count; i++) {
         fprintf(pf, "RW %s\n", pol->rw_paths.items[i]);
     }
@@ -542,40 +574,54 @@ static int save_policy(const char *policy_file, const struct policy_state *pol) 
     return 0;
 }
 
-static void save_auto_vpatch(const char *rootfs_dir, const struct policy_state *pol) {
+/* [Audit Fix 2-1] Separate URL-accessible patterns (PATH_DENY) from non-web-routable Canary Tripwire */
+static void save_auto_vpatch(const char *rootfs_dir, struct policy_state *pol) {
+    char canary_host[PATH_MAX * 2 + 32];
+    if (path_concat(canary_host, sizeof(canary_host), rootfs_dir, "/etc/.aegis_canary_secret") == 0) {
+        int cfd = open(canary_host, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (cfd >= 0) {
+            const char *msg = "AEGIS_PHASE3_CANARY_TRAP_DO_NOT_READ\n";
+            if (write(cfd, msg, strlen(msg)) > 0) {}
+            close(cfd);
+            sl_add(&pol->ro_paths, "/etc/.aegis_canary_secret");
+        }
+    }
+
     char vp_path[PATH_MAX * 2 + 32];
     if (path_concat(vp_path, sizeof(vp_path), rootfs_dir, "/etc/aegis.vpatch") < 0) return;
 
     FILE *vf = fopen(vp_path, "w");
     if (!vf) return;
 
-    fprintf(vf, "# Auto-synthesized by BistroHardened Builder v5\n");
-    fprintf(vf, "# 1. Phase-3 Active Deception Tripwires (Zero False-Positive -> EROFS + ENETDOWN)\n");
+    fprintf(vf, "# Auto-synthesized by BistroHardened Builder v6\n");
+    fprintf(vf, "# 1. Phase-3 Active Deception Tripwires (Non-web-routable Canary & Cloud Metadata)\n");
+    fprintf(vf, "#    Cannot be triggered by normal HTTP URL scanners; requires LFI traversal/RCE/SSRF!\n");
     fprintf(vf, "VPATCH_PHASE3_ACTION LOCKDOWN\n");
-    fprintf(vf, "VPATCH_TRIPWIRE_PATH *.bak\n");
-    fprintf(vf, "VPATCH_TRIPWIRE_PATH *.swp\n");
-    fprintf(vf, "VPATCH_TRIPWIRE_PATH *id_rsa\n");
+    fprintf(vf, "VPATCH_TRIPWIRE_PATH /etc/.aegis_canary_secret\n");
     fprintf(vf, "VPATCH_TRIPWIRE_NET 169.254.169.254:0\n\n");
 
-    fprintf(vf, "# 2. Proactive LFI & Terminal Injection Shields\n");
+    fprintf(vf, "# 2. Per-Request LFI & Backup File Shields (Blocks with EACCES; no global DoS)\n");
     fprintf(vf, "VPATCH_PATH_DENY *.env\n");
     fprintf(vf, "VPATCH_PATH_DENY *.pem\n");
     fprintf(vf, "VPATCH_PATH_DENY *.key\n");
+    fprintf(vf, "VPATCH_PATH_DENY *.bak\n");
+    fprintf(vf, "VPATCH_PATH_DENY *.swp\n");
+    fprintf(vf, "VPATCH_PATH_DENY *id_rsa\n");
     fprintf(vf, "VPATCH_ARG_DENY 16 1 0x5412\n");
 
     if (pol->net_unveil_peers.count > 0) {
-        fprintf(vf, "\n# 3. Network unveil: Auto-Learned Outbound Default-Deny Whitelist\n");
+        fprintf(vf, "\n# 3. Network unveil: Auto-Learned Outbound Default-Deny Whitelist (IPv4 & IPv6)\n");
         for (size_t i = 0; i < pol->net_unveil_peers.count; i++) {
             fprintf(vf, "VPATCH_NET_UNVEIL %s\n", pol->net_unveil_peers.items[i]);
         }
     }
     fclose(vf);
-    printf("[+] Synthesized virtual patch & tripwires: %s (%zu unveiled net peer(s))\n",
+    printf("[+] Synthesized virtual patch & canary tripwires: %s (%zu unveiled net peer(s))\n",
            vp_path, pol->net_unveil_peers.count);
 }
 
 /* ============================================================================
- * ptrace メモリ読み取り (文字列 & sockaddr 構造体) & パス正規化
+ * ptrace Memory Inspection (Strings & IPv4/IPv6 sockaddr)
  * ============================================================================ */
 static int read_tracee_bytes(pid_t pid, unsigned long addr, void *out, size_t len) {
     if (addr == 0 || len == 0) return -1;
@@ -596,6 +642,7 @@ static int read_tracee_bytes(pid_t pid, unsigned long addr, void *out, size_t le
     return 0;
 }
 
+/* [Audit Fix 3-1b] Learn both IPv4 & Native IPv6 ([::1]:port) and skip host stub 127.0.0.53:53 */
 static void learn_tracee_connect_peer(pid_t pid, const struct user_regs_struct *regs,
                                       struct policy_state *pol) {
     unsigned long addr_ptr = (unsigned long)regs->rsi;
@@ -605,33 +652,36 @@ static void learn_tracee_connect_peer(pid_t pid, const struct user_regs_struct *
     memset(&ss, 0, sizeof(ss));
     if (read_tracee_bytes(pid, addr_ptr, &ss, addr_len) < 0) return;
 
-    bool has_v4 = false;
-    uint32_t dst_ip = 0;
-    uint16_t dst_port = 0;
+    char ep[96] = {0};
 
     if (ss.ss_family == AF_INET && addr_len >= sizeof(struct sockaddr_in)) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
-        has_v4 = true;
-        dst_ip = sin->sin_addr.s_addr;
-        dst_port = ntohs(sin->sin_port);
+        uint16_t port = ntohs(sin->sin_port);
+        if (port == 0) return;
+        char ip_str[INET_ADDRSTRLEN] = {0};
+        if (!inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) return;
+        if (strcmp(ip_str, "127.0.0.53") == 0 && port == 53) return; /* Skip systemd-resolved host stub */
+        snprintf(ep, sizeof(ep), "%s:%u", ip_str, (unsigned int)port);
     } else if (ss.ss_family == AF_INET6 && addr_len >= sizeof(struct sockaddr_in6)) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&ss;
+        uint16_t port = ntohs(sin6->sin6_port);
+        if (port == 0) return;
         if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
-            has_v4 = true;
-            memcpy(&dst_ip, &sin6->sin6_addr.s6_addr[12], 4);
-            dst_port = ntohs(sin6->sin6_port);
+            uint32_t v4 = 0;
+            memcpy(&v4, &sin6->sin6_addr.s6_addr[12], 4);
+            char ip_str[INET_ADDRSTRLEN] = {0};
+            if (!inet_ntop(AF_INET, &v4, ip_str, sizeof(ip_str))) return;
+            if (strcmp(ip_str, "127.0.0.53") == 0 && port == 53) return;
+            snprintf(ep, sizeof(ep), "%s:%u", ip_str, (unsigned int)port);
+        } else {
+            char ip6_str[INET6_ADDRSTRLEN] = {0};
+            if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ip6_str, sizeof(ip6_str))) return;
+            snprintf(ep, sizeof(ep), "[%s]:%u", ip6_str, (unsigned int)port);
         }
     }
 
-    if (has_v4 && dst_port > 0) {
-        char ip_str[INET_ADDRSTRLEN] = {0};
-        if (inet_ntop(AF_INET, &dst_ip, ip_str, sizeof(ip_str))) {
-            char ep[64];
-            snprintf(ep, sizeof(ep), "%s:%u", ip_str, (unsigned int)dst_port);
-            if (sl_add(&pol->net_unveil_peers, ep)) {
-                printf("  [LEARN-NET-UNVEIL] Discovered outbound endpoint -> %s\n", ep);
-            }
-        }
+    if (ep[0] != '\0' && sl_add(&pol->net_unveil_peers, ep)) {
+        printf("  [LEARN-NET-UNVEIL] Discovered outbound endpoint -> %s\n", ep);
     }
 }
 
@@ -675,7 +725,11 @@ static void normalize_lexical_path(const char *raw, char *out, size_t out_sz) {
             if (nseg > 0) nseg--;
             continue;
         }
-        if (nseg < 256) segs[nseg++] = tok;
+        if (nseg >= 256) {
+            if (out_sz > 0) out[0] = '\0';
+            return;
+        }
+        segs[nseg++] = tok;
     }
 
     if (nseg == 0) {
@@ -685,7 +739,10 @@ static void normalize_lexical_path(const char *raw, char *out, size_t out_sz) {
     size_t pos = 0;
     for (int i = 0; i < nseg && pos + 2 < out_sz; i++) {
         int w = snprintf(out + pos, out_sz - pos, "/%s", segs[i]);
-        if (w < 0 || (size_t)w >= out_sz - pos) break;
+        if (w < 0 || (size_t)w >= out_sz - pos) {
+            out[0] = '\0';
+            return;
+        }
         pos += (size_t)w;
     }
 }
@@ -757,7 +814,7 @@ static bool should_ignore_host_path(const char *path, const char *abs_rootfs, co
 }
 
 /* ============================================================================
- * ワンパス自動学習エンジン (Phase 1/2 Temporal Ratchet + Network unveil 学習)
+ * One-Pass Auto-Learner (Phase 1/2 Ratchet + IPv4/IPv6 Network unveil)
  * ============================================================================ */
 static bool pid_mark_seen(pid_t *table, pid_t pid) {
     int empty_slot = -1;
@@ -806,7 +863,6 @@ static int run_learner(const char *aegis_bin, const char *ratchet_src, const cha
     if (pol->allow_net) fprintf(tf, "ALLOW_NET 1\n");
     for (size_t i = 0; i < pol->env_vars.count; i++) fprintf(tf, "ENV %s\n", pol->env_vars.items[i]);
     for (int i = 0; i < MAX_SYSCALL_NR; i++) {
-        /* Keep __NR_connect untracked in tmp_pol so SECCOMP_RET_TRACE captures every connect() peer! */
         if (pol->syscalls[i] && i != __NR_connect) fprintf(tf, "SYSCALL %d\n", i);
     }
     fclose(tf);
@@ -846,6 +902,8 @@ static int run_learner(const char *aegis_bin, const char *ratchet_src, const cha
 
     int status = 0;
     if (waitpid(child, &status, 0) < 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
         unlink(tmp_pol);
         return -1;
     }
@@ -854,7 +912,10 @@ static int run_learner(const char *aegis_bin, const char *ratchet_src, const cha
                                 PTRACE_O_TRACEVFORK   | PTRACE_O_TRACECLONE |
                                 PTRACE_O_TRACEEXEC    | PTRACE_O_EXITKILL;
     if (ptrace(PTRACE_SETOPTIONS, child, 0, (void *)ptrace_opts) < 0) {
+        /* [Audit Fix 3-1d] Terminate & reap stopped tracee on error */
         perror("[-] ptrace(SETOPTIONS)");
+        kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
         unlink(tmp_pol);
         return -1;
     }
@@ -871,7 +932,6 @@ static int run_learner(const char *aegis_bin, const char *ratchet_src, const cha
         pid_t pid = waitpid(-1, &status, __WALL);
         if (pid < 0) {
             if (errno == EINTR) continue;
-            if (errno == ECHILD) break;
             break;
         }
 
@@ -897,12 +957,10 @@ static int run_learner(const char *aegis_bin, const char *ratchet_src, const cha
             if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
                 long nr = (long)regs.orig_rax;
 
-                /* Capture outbound connect() endpoints across both Phase 1 & Phase 2 */
                 if (nr == __NR_connect) {
                     learn_tracee_connect_peer(pid, &regs, pol);
                 }
 
-                /* 1. Phase 1 & Phase 2 Temporal Ratchet イベントの自動学習 */
                 if (tag == TRACE_TAG_PHASE1_WX_MMAP) {
                     if (pol->freeze_code) {
                         pol->freeze_code = false;
@@ -947,14 +1005,17 @@ static int run_learner(const char *aegis_bin, const char *ratchet_src, const cha
                         printf("  [LEARN-PHASE2] Steady-state mmap(PROT_EXEC) detected -> PHASE2_FREEZE_CODE 0\n");
                     }
                 } else if (tag == TRACE_TAG_SYSCALL) {
-                    if (nr >= 0 && nr < MAX_SYSCALL_NR && !pol->syscalls[nr]) {
+                    bool skip_sc = false;
+#ifdef __NR_openat2
+                    if (nr == __NR_openat2) skip_sc = true;
+#endif
+                    if (!skip_sc && nr >= 0 && nr < MAX_SYSCALL_NR && !pol->syscalls[nr]) {
                         pol->syscalls[nr] = true;
                         new_sc_count++;
                         printf("  [LEARN-SYSCALL] nr = %ld\n", nr);
                     }
                 }
 
-                /* 3. ファイル・dlopen・子プロセス実行バイナリの自動パッキング */
                 if (learn_files && (tag == TRACE_TAG_OPEN || tag == TRACE_TAG_STAT ||
                                     tag == TRACE_TAG_PHASE1_EXECVE || tag == TRACE_TAG_PHASE2_OPEN)) {
                     unsigned long eff_tag = (tag == TRACE_TAG_PHASE1_EXECVE || tag == TRACE_TAG_PHASE2_OPEN)
@@ -1029,7 +1090,7 @@ static void write_dockerfile(const char *rootfs_dir, const char *target_binary, 
 
     if (has_vpatch) {
         fprintf(df,
-                "# Auto-generated by BistroHardened Builder v5\n"
+                "# Auto-generated by BistroHardened Builder v6\n"
                 "FROM scratch\n"
                 "COPY %s/ /\n"
                 "USER 65532:65532\n"
@@ -1037,7 +1098,7 @@ static void write_dockerfile(const char *rootfs_dir, const char *target_binary, 
                 rootfs_dir, target_binary);
     } else {
         fprintf(df,
-                "# Auto-generated by BistroHardened Builder v5\n"
+                "# Auto-generated by BistroHardened Builder v6\n"
                 "FROM scratch\n"
                 "COPY %s/ /\n"
                 "USER 65532:65532\n"
@@ -1073,10 +1134,11 @@ static void print_usage(const char *prog) {
             "  --aegis <path>            Path to compiled aegis-init (default: ./aegis-init)\n"
             "  --ratchet <path>          Path to compiled libaegis_ratchet.so (default: ./libaegis_ratchet.so)\n"
             "  --vpatch <path>           Path to compiled aegis-vpatch (default: ./aegis-vpatch if present)\n"
-            "  --privsep-so <path>       Path to compiled libaegis_privsep.so (default: ./libaegis_privsep.so if present)\n"
+            "  --with-privsep            Bundle libaegis_privsep.so for memfd_secret Vault integration\n"
+            "  --privsep-so <path>       Custom path to libaegis_privsep.so (implies --with-privsep)\n"
             "  --learn                   Auto-learn syscalls + Phase 1/2 ratchet + Network unveil\n"
             "  --learn-files             Auto-learn syscalls + bundle accessed files & dlopen .so\n"
-            "  --include-ro <src[:dst]>  Bundle extra file/dir as RO (e.g., ./app.py:/app/app.py)\n"
+            "  --include-ro <src[:dst]>  Bundle extra file/dir as RO (preserves symlinks)\n"
             "  --include-rx <src[:dst]>  Bundle extra ELF/dir as RX (+ resolve its .so deps)\n"
             "  --include-rw <dst_dir>    Create writable dir in rootfs & grant Landlock RW\n"
             "  --env <KEY=VAL>           Add sanitized static environment variable\n"
@@ -1103,6 +1165,7 @@ int main(int argc, char *argv[]) {
     const char *ratchet_src   = "./libaegis_ratchet.so";
     const char *vpatch_src    = "./aegis-vpatch";
     const char *privsep_so    = "./libaegis_privsep.so";
+    bool with_privsep         = false;
     bool do_learn             = is_learn;
     bool learn_files          = false;
     bool allow_net            = false;
@@ -1129,8 +1192,11 @@ int main(int argc, char *argv[]) {
             ratchet_src = argv[++i];
         } else if (strcmp(argv[i], "--vpatch") == 0 && i + 1 < argc) {
             vpatch_src = argv[++i];
+        } else if (strcmp(argv[i], "--with-privsep") == 0) {
+            with_privsep = true;
         } else if (strcmp(argv[i], "--privsep-so") == 0 && i + 1 < argc) {
-            privsep_so = argv[++i];
+            privsep_so   = argv[++i];
+            with_privsep = true;
         } else if (strcmp(argv[i], "--learn") == 0) {
             do_learn = true;
         } else if (strcmp(argv[i], "--learn-files") == 0) {
@@ -1183,7 +1249,7 @@ int main(int argc, char *argv[]) {
 
     bool bundled_vpatch = false;
     if (is_bundle) {
-        printf("[*] BistroHardened Builder v5 starting\n");
+        printf("[*] BistroHardened Builder v6 starting\n");
         printf("[*] Target : %s\n", target_binary);
         printf("[*] RootFS : %s\n\n", rootfs_dir);
 
@@ -1212,7 +1278,12 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "[!] Warning: '%s' not found; Temporal Ratchet will be skipped unless built.\n", ratchet_src);
         }
 
-        if (access(privsep_so, R_OK) == 0) {
+        /* [Audit Fix 3-2] Only bundle libaegis_privsep.so when --with-privsep is explicitly requested */
+        if (with_privsep) {
+            if (access(privsep_so, R_OK) != 0) {
+                fprintf(stderr, "[-] '--with-privsep' specified but '%s' not found\n", privsep_so);
+                return EXIT_FAILURE;
+            }
             printf("[+] Injecting Secret Memory Evaporator -> %s/lib/libaegis_privsep.so\n", rootfs_dir);
             if (copy_to_rootfs(privsep_so, rootfs_dir, "/lib/libaegis_privsep.so", 0755) < 0) {
                 return EXIT_FAILURE;
@@ -1279,8 +1350,9 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (save_policy(policy_file, &pol) < 0) return EXIT_FAILURE;
+    /* Synthesize vpatch first so /etc/.aegis_canary_secret is registered into pol.ro_paths */
     save_auto_vpatch(rootfs_dir, &pol);
+    if (save_policy(rootfs_dir, policy_file, &pol) < 0) return EXIT_FAILURE;
 
     printf("[+] Saved policy: %s (%zu RX, %zu RO, %zu RW | P1: code=%d exec=%d tls=%d | P2: listen=%d open=%d net=%d fork=%d code=%d)\n",
            policy_file, pol.rx_paths.count, pol.ro_paths.count, pol.rw_paths.count,
