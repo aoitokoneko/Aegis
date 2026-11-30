@@ -1,7 +1,11 @@
 /**
  * ============================================================================
- * File: aegis_init.c (BistroHardened Runtime Security Launcher v4)
+ * File: aegis_init.c (BistroHardened Runtime Security Launcher v5)
  * SPDX-License-Identifier: Apache-2.0
+ * Audit Fixes:
+ *   - [1-1] Block openat2 with ENOSYS so libc falls back to mediated openat()
+ *   - [1-4] Enforce full Landlock FS access mask (MAKE_SYM/FIFO/SOCK + ABI v2/v3)
+ *   - [3-2] Decouple libaegis_privsep.so preload from ratchet bitmask
  * Build: gcc -O2 -Wall -Wextra aegis_init.c -o aegis-init
  * ============================================================================
  */
@@ -30,19 +34,29 @@
 #ifndef SECCOMP_RET_KILL_PROCESS
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
 #endif
+#ifndef LANDLOCK_CREATE_RULESET_VERSION
+#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_REFER
+#define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
 
 #define DEFAULT_POLICY_PATH "/etc/aegis.policy"
 #define RATCHET_SO_PATH     "/lib/libaegis_ratchet.so"
+#define PRIVSEP_SO_PATH     "/lib/libaegis_privsep.so"
 #define MAX_EXTRA_SYSCALLS  512
 #define MAX_CUSTOM_ENVS     64
 #define MAX_BPF_INSNS       2048
 
-/* SECCOMP_RET_TRACE の通知タグ */
+/* SECCOMP_RET_TRACE notification tags */
 #define TRACE_TAG_SYSCALL   0U
 #define TRACE_TAG_OPEN      1U
 #define TRACE_TAG_STAT      2U
 
-/* Phase 1 & Phase 2 Ratchet ビットフラグ */
+/* Phase 1 & Phase 2 Ratchet bitflags */
 #define RATCHET_P1_FREEZE_CODE   (1U << 0)
 #define RATCHET_P1_FREEZE_EXECVE (1U << 1)
 #define RATCHET_P1_FREEZE_TLS    (1U << 2)
@@ -52,7 +66,6 @@
 #define RATCHET_P2_FREEZE_FORK   (1U << 6)
 #define RATCHET_LEARN_MODE       (1U << 7)
 #define RATCHET_P2_FREEZE_CODE   (1U << 8)
-#define PRIVSEP_SO_PATH          "/lib/libaegis_privsep.so"
 
 struct aegis_policy_cfg {
     int   extra_syscalls[MAX_EXTRA_SYSCALLS];
@@ -60,11 +73,11 @@ struct aegis_policy_cfg {
     char *env_vars[MAX_CUSTOM_ENVS + 8];
     int   env_count;
     bool  allow_net;
-    /* Phase 1 (main突入時) */
+    /* Phase 1 (at main() entry) */
     bool  freeze_code;
     bool  freeze_execve;
     bool  freeze_tls;
-    /* Phase 2 (listen完了・定常ループ突入時) */
+    /* Phase 2 (after listen()) */
     bool  p2_on_listen;
     bool  p2_freeze_open;
     bool  p2_freeze_net;
@@ -103,12 +116,16 @@ static void add_landlock_path(int ruleset_fd, const char *path, __u64 access_rig
     int fd = open(path, O_PATH | O_CLOEXEC);
     if (fd < 0) return;
 
+    /* Non-directory inodes only accept file-level access bits in Landlock */
     if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
-        access_rights &= ~(LANDLOCK_ACCESS_FS_READ_DIR |
-                           LANDLOCK_ACCESS_FS_REMOVE_DIR |
-                           LANDLOCK_ACCESS_FS_REMOVE_FILE |
-                           LANDLOCK_ACCESS_FS_MAKE_REG |
-                           LANDLOCK_ACCESS_FS_MAKE_DIR);
+        access_rights &= (LANDLOCK_ACCESS_FS_EXECUTE |
+                          LANDLOCK_ACCESS_FS_WRITE_FILE |
+                          LANDLOCK_ACCESS_FS_READ_FILE |
+                          LANDLOCK_ACCESS_FS_TRUNCATE);
+    }
+    if (access_rights == 0) {
+        close(fd);
+        return;
     }
 
     struct landlock_path_beneath_attr rule = {
@@ -126,6 +143,9 @@ static void add_landlock_path(int ruleset_fd, const char *path, __u64 access_rig
 
 static void add_extra_syscall(struct aegis_policy_cfg *cfg, int nr) {
     if (nr < 0 || nr > 1024) return;
+#ifdef __NR_openat2
+    if (nr == __NR_openat2) return; /* Never whitelist openat2; force openat fallback */
+#endif
     for (int i = 0; i < cfg->extra_count; i++) {
         if (cfg->extra_syscalls[i] == nr) return;
     }
@@ -157,15 +177,25 @@ static void load_policy_and_apply_landlock(const char *policy_path,
     cfg->freeze_execve = true;
     cfg->freeze_tls    = true;
 
+    int abi = ll_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    __u64 handled_fs = LANDLOCK_ACCESS_FS_EXECUTE |
+                       LANDLOCK_ACCESS_FS_WRITE_FILE |
+                       LANDLOCK_ACCESS_FS_READ_FILE |
+                       LANDLOCK_ACCESS_FS_READ_DIR |
+                       LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                       LANDLOCK_ACCESS_FS_REMOVE_FILE |
+                       LANDLOCK_ACCESS_FS_MAKE_CHAR |
+                       LANDLOCK_ACCESS_FS_MAKE_DIR |
+                       LANDLOCK_ACCESS_FS_MAKE_REG |
+                       LANDLOCK_ACCESS_FS_MAKE_SOCK |
+                       LANDLOCK_ACCESS_FS_MAKE_FIFO |
+                       LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+                       LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if (abi >= 2) handled_fs |= LANDLOCK_ACCESS_FS_REFER;
+    if (abi >= 3) handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+
     struct landlock_ruleset_attr attr = {
-        .handled_access_fs = LANDLOCK_ACCESS_FS_EXECUTE |
-                             LANDLOCK_ACCESS_FS_WRITE_FILE |
-                             LANDLOCK_ACCESS_FS_READ_FILE |
-                             LANDLOCK_ACCESS_FS_READ_DIR |
-                             LANDLOCK_ACCESS_FS_REMOVE_DIR |
-                             LANDLOCK_ACCESS_FS_REMOVE_FILE |
-                             LANDLOCK_ACCESS_FS_MAKE_REG |
-                             LANDLOCK_ACCESS_FS_MAKE_DIR,
+        .handled_access_fs = handled_fs,
     };
 
     int ruleset_fd = ll_create_ruleset(&attr, sizeof(attr), 0);
@@ -176,10 +206,14 @@ static void load_policy_and_apply_landlock(const char *policy_path,
 
     __u64 rx_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
     __u64 ro_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    /* Note: MAKE_SYM, MAKE_CHAR, MAKE_BLOCK, MAKE_FIFO, MAKE_SOCK are intentionally omitted from rw_rights
+     * so attackers cannot create symlinks in /tmp to bypass path-based virtual patches! */
     __u64 rw_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
                       LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
                       LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
                       LANDLOCK_ACCESS_FS_REMOVE_DIR;
+    if (abi >= 2) rw_rights |= LANDLOCK_ACCESS_FS_REFER;
+    if (abi >= 3) rw_rights |= LANDLOCK_ACCESS_FS_TRUNCATE;
 
     FILE *fp = fopen(policy_path, "r");
     if (!fp) {
@@ -233,9 +267,17 @@ static void load_policy_and_apply_landlock(const char *policy_path,
         if (env_rso && env_rso[0] == '/') ratchet_so = env_rso;
     }
 
+    bool has_privsep = (!learn_trace && access(PRIVSEP_SO_PATH, R_OK) == 0);
+    bool use_ratchet = false;
+    unsigned int rmask = 0;
+
+    if (has_privsep) {
+        add_landlock_path(ruleset_fd, PRIVSEP_SO_PATH, rx_rights);
+        add_extra_syscall(cfg, 447); /* __NR_memfd_secret */
+    }
+
     if (access(ratchet_so, R_OK) == 0) {
         add_landlock_path(ruleset_fd, ratchet_so, rx_rights);
-        unsigned int rmask = 0;
         if (cfg->freeze_code)    rmask |= RATCHET_P1_FREEZE_CODE;
         if (cfg->freeze_execve)  rmask |= RATCHET_P1_FREEZE_EXECVE;
         if (cfg->freeze_tls)     rmask |= RATCHET_P1_FREEZE_TLS;
@@ -245,21 +287,24 @@ static void load_policy_and_apply_landlock(const char *policy_path,
         if (cfg->p2_freeze_fork) rmask |= RATCHET_P2_FREEZE_FORK;
         if (cfg->p2_freeze_code) rmask |= RATCHET_P2_FREEZE_CODE;
         if (learn_trace)         rmask |= RATCHET_LEARN_MODE;
+        if (rmask != 0)          use_ratchet = true;
+    }
 
-        if (rmask != 0) {
-            static char preload_env[4096];
-            static char ratchet_env[64];
-            if (access(PRIVSEP_SO_PATH, R_OK) == 0) {
-                add_landlock_path(ruleset_fd, PRIVSEP_SO_PATH, rx_rights);
-                add_extra_syscall(cfg, 447); /* __NR_memfd_secret */
-                snprintf(preload_env, sizeof(preload_env), "LD_PRELOAD=%s:%s", PRIVSEP_SO_PATH, ratchet_so);
-            } else {
-                snprintf(preload_env, sizeof(preload_env), "LD_PRELOAD=%s", ratchet_so);
-            }
-            snprintf(ratchet_env, sizeof(ratchet_env), "AEGIS_RATCHET=0x%x", rmask);
-            cfg->env_vars[cfg->env_count++] = preload_env;
-            cfg->env_vars[cfg->env_count++] = ratchet_env;
+    if (has_privsep || use_ratchet) {
+        static char preload_env[4096];
+        if (has_privsep && use_ratchet) {
+            snprintf(preload_env, sizeof(preload_env), "LD_PRELOAD=%s:%s", PRIVSEP_SO_PATH, ratchet_so);
+        } else if (has_privsep) {
+            snprintf(preload_env, sizeof(preload_env), "LD_PRELOAD=%s", PRIVSEP_SO_PATH);
+        } else {
+            snprintf(preload_env, sizeof(preload_env), "LD_PRELOAD=%s", ratchet_so);
         }
+        cfg->env_vars[cfg->env_count++] = preload_env;
+    }
+    if (use_ratchet) {
+        static char ratchet_env[64];
+        snprintf(ratchet_env, sizeof(ratchet_env), "AEGIS_RATCHET=0x%x", rmask);
+        cfg->env_vars[cfg->env_count++] = ratchet_env;
     }
 
     cfg->env_vars[cfg->env_count] = NULL;
@@ -306,17 +351,17 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
     struct sock_filter f[MAX_BPF_INSNS];
     size_t n = 0;
 
-    /* 1. アーキテクチャ検証 (x86_64限定) */
+    /* 1. Architecture check (x86_64 only) */
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)));
     bpf_emit(f, &n, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 
-    /* 2. システムコール番号ロード & x32 ABI 遮断 */
+    /* 2. Load syscall number & block x32 ABI */
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
     bpf_emit(f, &n, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, __X32_SYSCALL_BIT, 0, 1));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 
-    /* 3. Phase 0 Strict W^X: mmap RWX 処刑 */
+    /* 3. Phase 0 Strict W^X: kill mmap RWX */
     bpf_emit(f, &n, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 5));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_WRITE | PROT_EXEC));
@@ -324,7 +369,7 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
-    /* 4. Strict W^X: mprotect PROT_EXEC 処刑 */
+    /* 4. Strict W^X: kill mprotect PROT_EXEC */
     bpf_emit(f, &n, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 0, 4));
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])));
     bpf_emit(f, &n, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1));
@@ -339,7 +384,7 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
     bpf_emit(f, &n, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 #endif
 
-    /* 5. 不変ブラックリスト */
+    /* 5. Immutable dangerous syscall blacklist */
     static const uint32_t never_allow[] = {
         __NR_ptrace, __NR_kexec_load, __NR_mount, __NR_umount2,
         __NR_pivot_root, __NR_chroot, __NR_init_module, __NR_swapon,
@@ -364,7 +409,12 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
         bpf_kill_nr(f, &n, never_allow[i]);
     }
 
-    /* 6. ネットワーク制御 */
+#ifdef __NR_openat2
+    /* [Audit Fix 1-1] Return ENOSYS on openat2 so libc cleanly falls back to mediated openat() */
+    bpf_errno_nr(f, &n, __NR_openat2, ENOSYS);
+#endif
+
+    /* 6. Network control */
     if (!cfg->allow_net) {
         bpf_errno_nr(f, &n, __NR_socket, EACCES);
         bpf_errno_nr(f, &n, __NR_connect, EACCES);
@@ -372,13 +422,10 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
         bpf_errno_nr(f, &n, __NR_listen, EACCES);
     }
 
-    /* 6b. ファイル自動学習モード時のみ、ファイル系Syscallをptrace通知 */
+    /* 6b. File auto-learning ptrace hooks */
     if (learn_files) {
         bpf_trace_nr(f, &n, __NR_open, TRACE_TAG_OPEN);
         bpf_trace_nr(f, &n, __NR_openat, TRACE_TAG_OPEN);
-#ifdef __NR_openat2
-        bpf_trace_nr(f, &n, __NR_openat2, TRACE_TAG_OPEN);
-#endif
         bpf_trace_nr(f, &n, __NR_execve, TRACE_TAG_OPEN);
 #ifdef __NR_execveat
         bpf_trace_nr(f, &n, __NR_execveat, TRACE_TAG_OPEN);
@@ -396,7 +443,7 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
 #endif
     }
 
-    /* 7. ベースホワイトリスト */
+    /* 7. Base syscall allowlist (openat2 intentionally excluded -> handled by ENOSYS above) */
     static const uint32_t base_allow[] = {
         __NR_seccomp,
         __NR_execve, __NR_brk, __NR_munmap, __NR_mremap, __NR_madvise,
@@ -409,9 +456,6 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
         __NR_read, __NR_write, __NR_readv, __NR_writev,
         __NR_pread64, __NR_pwrite64,
         __NR_open, __NR_openat,
-#ifdef __NR_openat2
-        __NR_openat2,
-#endif
         __NR_close,
 #ifdef __NR_close_range
         __NR_close_range,
@@ -441,7 +485,7 @@ static void apply_seccomp_filter(const struct aegis_policy_cfg *cfg, bool learn_
         bpf_allow_nr(f, &n, base_allow[i]);
     }
 
-    /* 8. ポリシー内の追加学習済み Syscall */
+    /* 8. Policy-learned extra syscalls */
     for (int i = 0; i < cfg->extra_count; i++) {
         bpf_allow_nr(f, &n, (uint32_t)cfg->extra_syscalls[i]);
     }
